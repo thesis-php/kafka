@@ -480,6 +480,19 @@ How to read this file:
   does not answer, this commit can take up to 5 attempts of
   `Config::$requestTimeout` each. The leave request is bounded since task
   021, this commit is not.
+- Planned in task 022: checked against the code after task 020. Every item
+  is still true. New, from the code, not seen on a broker:
+  - `OffsetCommitter::commitUncommitted()` keeps the positions of the
+    partitions that the member lost. When the member owns such a partition
+    again, the old position is sent and can move the offset back. Task 022
+    fixes it.
+  - The commit methods can throw the `CancelledException` of the time limit
+    of `Coordinator::request()`, and they work on a closed consumer. Task
+    022 fixes both.
+  - Not a part of task 022: `commitRecords()` with a record of an earlier
+    generation, for a partition that the member lost and owns again, can
+    still move the offset back. A `Consumer\Record` does not know its
+    generation. No task fixes it yet.
 
 ## 009 Topic ids in offset commit
 
