@@ -266,6 +266,47 @@ final readonly class ConsumerLifecycleTest
     }
 
     #[Test]
+    public function groupCommitAfterCloseThrowsConsumerClosed(): void
+    {
+        Kafka::test(static function (Kafka $kafka): void {
+            $topic = $kafka->topic();
+            self::produceBatches($kafka->producer(), $topic, count: 1);
+
+            $groupId = $kafka->groupId();
+            $consumer = $kafka->groupConsumer($topic, $groupId);
+            $records = $kafka->consume($consumer, count: 1);
+
+            $consumer->close();
+
+            self::assertCommitsThrowConsumerClosed($consumer, $records);
+            Assert::same($kafka->committedOffset($groupId, $topic, 0), -1);
+        });
+    }
+
+    #[Test]
+    public function groupCommitAfterFatalErrorThrowsConsumerClosed(): void
+    {
+        Kafka::test(static function (Kafka $kafka): void {
+            $topic = self::compressedTopic($kafka);
+            $records = $kafka->consume($kafka->groupConsumer($topic), count: 1);
+
+            $groupId = $kafka->groupId();
+            $consumer = $kafka->groupConsumer($topic, $groupId, decompressors: new Compressor\Registry());
+
+            try {
+                foreach ($consumer->consume(cancellation: new TimeoutCancellation(10)) as $_) {
+                    Assert::fail('The consumer must not read records.');
+                }
+            } catch (UnsupportedCodec) {
+                // The fatal error of this scenario.
+            }
+
+            self::assertCommitsThrowConsumerClosed($consumer, $records);
+            Assert::same($kafka->committedOffset($groupId, $topic, 0), -1);
+        });
+    }
+
+    #[Test]
     public function groupTimeLimitThrowsRequestTimedOut(): void
     {
         Kafka::connect(Kafka::PROXIED_BROKER)->timeout(TimeSpan::fromSeconds(30))->test(static function (Kafka $kafka): void {
@@ -497,6 +538,27 @@ final readonly class ConsumerLifecycleTest
         Assert::same(self::closedError($consumer), ConsumerClosed::class);
 
         $consumer->close();
+    }
+
+    /**
+     * @param list<Consumer\Record> $records
+     */
+    private static function assertCommitsThrowConsumerClosed(Consumer $consumer, array $records): void
+    {
+        \assert($records !== []);
+
+        $errors = [];
+
+        foreach ([static fn() => $consumer->commitRecords($records), $consumer->commitUncommitted(...)] as $commit) {
+            try {
+                $commit();
+                $errors[] = null;
+            } catch (\Throwable $e) {
+                $errors[] = $e::class;
+            }
+        }
+
+        Assert::same($errors, [ConsumerClosed::class, ConsumerClosed::class]);
     }
 
     /**

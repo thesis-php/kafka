@@ -217,7 +217,9 @@ Notes:
   $offset)` deletes the records before the offset, so the log starts there.
   `commitOffset($groupId, $topic, $partition, $offset)` commits an offset for
   a group without members, as an admin tool does; the broker does not check
-  the offset. `groupMembers($groupId)` returns the member ids of a group.
+  the offset. `committedOffset($groupId, $topic, $partition)` returns the
+  committed offset of a group (-1 when there is none).
+  `groupMembers($groupId)` returns the member ids of a group.
   `negotiatedVersion(ApiKey::Produce)` returns the version that the
   client uses with the broker of the run.
   `createClient(seeds:, metadataMaxAge:, connectTimeout:, requestTimeout:)`
@@ -253,7 +255,7 @@ Notes:
   the producer another request timeout. `proxiedConsumer($topics, $config,
   requestTimeout: $limit)` does the same for a direct consumer and returns
   `[$proxy, $consumer]`. `proxiedGroupConsumer($topics, requestTimeout:,
-  sessionTimeout:, heartbeatInterval:)` does the same for a group consumer,
+  sessionTimeout:, heartbeatInterval:, groupId:)` does the same for a group consumer,
   so the connection to the group coordinator goes through the proxy too.
   Note that each
   kind of request (produce, metadata, ...) has its own connection, so a
@@ -284,7 +286,9 @@ Notes:
   `$kafka->topicName()`. The kit deletes it at the end. Wait for such a topic
   with `$kafka->waitUntilTopicReady()`. Use `$kafka->deleteTopic()` only when
   the deletion is a part of the scenario.
-- Every wait has a time limit. Read records with `$kafka->consume()`. Wait for
+- Every wait has a time limit. Read records with `$kafka->consume()`. It
+  finishes every batch that it reads, so autocommit can commit the batch. A
+  test of a batch in work writes its own `foreach` and leaves it with `break`. Wait for
   any other condition with `$kafka->poll($probe)->until($condition)`. Optional
   steps before `until()`: `expecting()`, `within()`, `describedBy()`. Do not write your own wait
   loop, and do not use `usleep()` or `sleep()`: they block the event loop.

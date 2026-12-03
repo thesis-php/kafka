@@ -493,6 +493,11 @@ How to read this file:
     generation, for a partition that the member lost and owns again, can
     still move the offset back. A `Consumer\Record` does not know its
     generation. No task fixes it yet.
+- Found in task 022, from the code: the autocommit timer does not wait for
+  its last commit. Commits run one after another since task 022
+  (`OffsetCommitter::commit()`), so each tick of the timer adds one more
+  waiting commit while the coordinator is slow. They end with the consumer
+  or with their own time limits. No task fixes it yet.
 
 ## 009 Topic ids in offset commit
 
@@ -544,6 +549,15 @@ How to read this file:
   callers that find the coordinator at the same time now both send
   FindCoordinator. No test covers two callers: the test kit cannot hold a
   FindCoordinator request at a known moment.
+
+- Found in task 022, seen on a broker: the note of task 039 about
+  `discover()` outside the `try` is confirmed. On a silent broker a group
+  request ends after about 2 request timeouts, not after 5 attempts
+  (`GroupCommitTest::closeWithAutocommitIsBounded` showed the timing).
+- Found in task 022, from a run of Infection on
+  `src/Consumer/Internal/GroupConsumer.php`: the mutant that removes the
+  early `return` of `GroupConsumer::leaveGroup()` escapes. No test checks
+  that a static member (`groupInstanceId`) sends no LeaveGroup.
 
 ## 024 Compression codecs
 

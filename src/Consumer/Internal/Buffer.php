@@ -82,7 +82,12 @@ final class Buffer
     }
 
     /**
+     * A value is done when the reader asks for the next value, or when the
+     * iteration ends on its own after this value. A value is not done when the
+     * reader leaves the loop with break or with an exception.
+     *
      * @param \Closure(T): ?non-empty-list<Consumer\Record> $accept gives the records of a value, null drops the value
+     * @param ?\Closure(T): void $done gets each value that the reader is done with
      * @return iterable<non-empty-list<Consumer\Record>>
      * @throws Exception\ConsumerClosed
      * @throws Exception\ConsumerBusy
@@ -92,6 +97,7 @@ final class Buffer
         Consumer\ConsumeMode $mode,
         ?Cancellation $cancellation,
         \Closure $accept,
+        ?\Closure $done = null,
     ): iterable {
         if ($this->closed) {
             $this->throwFailure();
@@ -110,7 +116,7 @@ final class Buffer
             Consumer\ConsumeMode::Stream => new NullCancellation(),
         };
 
-        $reader = $this->iterate($mode, $cancellation, $accept);
+        $reader = $this->iterate($mode, $cancellation, $accept, $done);
         $this->reader = \WeakReference::create($reader);
 
         return $reader;
@@ -145,12 +151,14 @@ final class Buffer
 
     /**
      * @param \Closure(T): ?non-empty-list<Consumer\Record> $accept
+     * @param ?\Closure(T): void $done
      * @return \Generator<int, non-empty-list<Consumer\Record>, mixed, void>
      */
     private function iterate(
         Consumer\ConsumeMode $mode,
         Cancellation $cancellation,
         \Closure $accept,
+        ?\Closure $done,
     ): \Generator {
         try {
             $yielded = false;
@@ -186,6 +194,12 @@ final class Buffer
                     $yielded = true;
 
                     yield $records;
+
+                    // The generator runs on only when the reader asks for more.
+                    // A break or an exception of the reader never gets here.
+                    if ($done !== null) {
+                        $done($value[0]);
+                    }
                 }
             }
         } finally {
