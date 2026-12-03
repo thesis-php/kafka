@@ -136,7 +136,9 @@ final readonly class GroupCommitTest
                 $stop->cancel();
             }
 
-            Assert::true($partition !== null);
+            if ($partition === null) {
+                Assert::fail('The first member read no batch.');
+            }
 
             $first->close();
 
