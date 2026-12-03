@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Thesis\Kafka;
 
+use Amp\Cancellation;
 use Amp\Future;
+use Monolog\Handler\TestHandler;
+use Monolog\Logger;
 use Testo\Assert;
 use Testo\Retry;
 use Testo\Test;
@@ -195,7 +198,9 @@ final readonly class GroupConsumerTest
     #[Test]
     public function twoMembersEachOwnOnePartition(): void
     {
-        Kafka::test(static function (Kafka $kafka): void {
+        $log = new TestHandler();
+
+        Kafka::connect()->logger(new Logger('test', [$log]))->test(static function (Kafka $kafka) use ($log): void {
             $topic = $kafka->topic(partitions: 2);
             $groupId = $kafka->groupId();
 
@@ -207,6 +212,14 @@ final readonly class GroupConsumerTest
 
             /** @var Future<list<Consumer\Record>> $secondFuture */
             $secondFuture = async($kafka->consume(...), $second, 2);
+
+            // A member that is alone in the group reads both partitions. Records produced
+            // before the rebalance could reach both members.
+            $kafka
+                ->poll(static fn(Cancellation $_) => self::startedGenerations($log))
+                ->expecting('a generation that both members started')
+                ->describedBy(static fn(array $starts) => json_encode($starts, JSON_THROW_ON_ERROR))
+                ->until(static fn(array $starts) => \in_array(2, $starts, true));
 
             $producer = $kafka->producer();
             $producer->produceSync([
@@ -237,6 +250,24 @@ final readonly class GroupConsumerTest
                 ['p0-0', 'p0-1', 'p1-0', 'p1-1'],
             );
         });
+    }
+
+    /**
+     * @return array<int, int> how many members started each generation
+     */
+    private static function startedGenerations(TestHandler $log): array
+    {
+        $starts = [];
+
+        foreach ($log->getRecords() as $record) {
+            $generation = $record->context['generationId'] ?? null;
+
+            if ($record->message === 'group started' && \is_int($generation)) {
+                $starts[$generation] = ($starts[$generation] ?? 0) + 1;
+            }
+        }
+
+        return $starts;
     }
 
     /**

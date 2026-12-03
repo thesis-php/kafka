@@ -25,8 +25,8 @@ use function Amp\async;
 final class GroupConsumer implements Consumer
 {
     /**
-     * The membership of the generation currently running. Read by {@see commitRecords()};
-     * a commit carrying a stale generation is rejected by the coordinator.
+     * The membership of the generation currently running. The next join compares it
+     * with the new one to log the change of the assignment.
      */
     private ?GroupConsumer\Membership $membership = null;
 
@@ -70,31 +70,28 @@ final class GroupConsumer implements Consumer
             if ($this->group->autocommit) {
                 $this->autocommitId = EventLoop::repeat(
                     $this->group->autocommitInterval->toSeconds(3),
-                    $this->doCommitUncommitted(...),
+                    fn() => $this->autocommit($this->cancellation->getCancellation()),
                 );
             }
         }
 
-        return $this->buffer->read($mode, $cancellation, $this->accept(...));
+        return $this->buffer->read($mode, $cancellation, $this->accept(...), $this->committer->processed(...));
     }
 
     #[\Override]
     public function commitRecords(array|Consumer\Record $records): void
     {
-        $membership = $this->membership
-            ?? throw new \LogicException('Cannot commit before the consumer has joined the group.');
-
         if (!\is_array($records)) {
             $records = [$records];
         }
 
-        $this->committer->commitRecords($records, $membership);
+        $this->commit(fn(Cancellation $cancellation) => $this->committer->commitRecords($records, $cancellation));
     }
 
     #[\Override]
     public function commitUncommitted(): void
     {
-        $this->doCommitUncommitted();
+        $this->commit($this->committer->commitDelivered(...));
     }
 
     #[\Override]
@@ -151,6 +148,7 @@ final class GroupConsumer implements Consumer
                 }
 
                 $this->membership = $membership;
+                $this->committer->assign($membership);
 
                 $session = new GroupConsumer\GroupSession(
                     consumer: $this->consumer,
@@ -164,12 +162,11 @@ final class GroupConsumer implements Consumer
                 // Blocks for the whole generation, returns here to rejoin on rebalance.
                 $session->run($this->buffer, $cancellation);
 
-                // Commit the delivered position before rejoining. Without this, a
-                // rebalance re-delivers everything consumed since the last periodic
-                // commit. Only when autocommit is on: it commits the delivered
-                // position too, so the behaviour stays the same.
-                if ($this->group->autocommit) {
-                    $this->doCommitUncommitted();
+                // Commit the processed position before rejoining. Without this, a
+                // rebalance re-delivers everything processed since the last periodic
+                // commit. close() commits on its own, after the loop.
+                if ($this->group->autocommit && !$cancellation->isRequested()) {
+                    $this->autocommit($cancellation);
                 }
             }
         } catch (\Throwable $e) {
@@ -181,6 +178,12 @@ final class GroupConsumer implements Consumer
             }
         } finally {
             $this->consumer->stop();
+
+            // The run cancellation has fired here, so the commit at close() has its own limit.
+            if (!$failed && $this->group->autocommit) {
+                $this->autocommit(new TimeoutCancellation($this->closeTimeout()));
+            }
+
             $this->leaveGroup($memberId);
 
             // Nobody calls close() after a fatal error, so the connections are closed here.
@@ -216,8 +219,7 @@ final class GroupConsumer implements Consumer
      * cluster connection is still open (close() drops it only after we return).
      * Static members keep their slot across restarts and don't leave.
      *
-     * The leave has the request timeout, but not more than the session timeout:
-     * after the session timeout the coordinator removes the member anyway.
+     * The leave has {@see closeTimeout()}.
      *
      * @param string $memberId the last generation's member id, '' if never joined
      */
@@ -226,11 +228,6 @@ final class GroupConsumer implements Consumer
         if ($memberId === '' || $this->group->groupInstanceId !== null) {
             return;
         }
-
-        $timeout = min(
-            $this->requestTimeout->toSeconds(3),
-            $this->group->sessionTimeout->toSeconds(3),
-        );
 
         try {
             $response = $this->coordinator->request(
@@ -245,7 +242,7 @@ final class GroupConsumer implements Consumer
                         ),
                     ],
                 ),
-                new TimeoutCancellation($timeout),
+                new TimeoutCancellation($this->closeTimeout()),
             );
 
             $errors = Errors::for($response);
@@ -268,20 +265,55 @@ final class GroupConsumer implements Consumer
             return null;
         }
 
-        $this->committer->mark($delivery->records);
+        $this->committer->delivered($delivery->records);
 
         return $delivery->records;
     }
 
-    private function doCommitUncommitted(): void
+    /**
+     * The request timeout, but not more than the session timeout: after the
+     * session timeout the coordinator removes the member anyway.
+     */
+    private function closeTimeout(): float
     {
-        // Nothing to commit until the consumer has joined and started delivering.
-        if ($this->membership === null) {
-            return;
+        return min(
+            $this->requestTimeout->toSeconds(3),
+            $this->group->sessionTimeout->toSeconds(3),
+        );
+    }
+
+    /**
+     * A commit of the user. close() stops it.
+     *
+     * @param \Closure(Cancellation): void $commit
+     * @throws Exception
+     */
+    private function commit(\Closure $commit): void
+    {
+        if ($this->state === GroupConsumer\ConsumerState::Closed) {
+            throw new Exception\ConsumerClosed();
         }
 
         try {
-            $this->committer->commitUncommitted($this->membership);
+            $commit($this->cancellation->getCancellation());
+        } catch (CancelledException $e) {
+            // Without close() it is a time limit of the commit request.
+            if ($this->cancellation->isCancelled()) {
+                throw new Exception\ConsumerClosed(previous: $e);
+            }
+
+            throw new Exception\RequestTimedOut($e);
+        }
+    }
+
+    /**
+     * A commit that the consumer makes on its own. It commits only what the
+     * user has processed. A failure does not reach the user.
+     */
+    private function autocommit(Cancellation $cancellation): void
+    {
+        try {
+            $this->committer->commitProcessed($cancellation);
         } catch (\Throwable $e) {
             // @infection-ignore-all
             $this->logger->warning('autocommit failed', ['exception' => $e]);

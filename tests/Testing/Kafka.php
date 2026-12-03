@@ -7,6 +7,7 @@ namespace Thesis\Kafka\Testing;
 use Amp\Cancellation;
 use Amp\CancelledException;
 use Amp\CompositeCancellation;
+use Amp\DeferredCancellation;
 use Amp\TimeoutCancellation;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
@@ -415,6 +416,68 @@ final readonly class Kafka
     }
 
     /**
+     * Returns the committed offset of a partition for a group, -1 when the
+     * group has no committed offset for it.
+     *
+     * @param non-empty-string $groupId
+     * @param non-empty-string $topic
+     * @param non-negative-int $partition
+     */
+    public function committedOffset(string $groupId, string $topic, int $partition): int
+    {
+        $limit = $this->limit(TimeSpan::fromSeconds(self::DEFAULT_WAIT_SECONDS));
+        $topicId = $this->probe()->lookup([$topic], $limit)->topics[$topic]->topicId ?? Uuid::fromString(Uuid::NIL);
+
+        $response = $this->coordinator($groupId)->request(
+            new Generated\OffsetFetchRequest(
+                groupId: $groupId,
+                topics: [new Generated\OffsetFetchRequest\OffsetFetchRequestTopic(name: $topic, partitionIndexes: [$partition])],
+                groups: [
+                    new Generated\OffsetFetchRequest\OffsetFetchRequestGroup(
+                        groupId: $groupId,
+                        memberId: null,
+                        memberEpoch: -1,
+                        topics: [
+                            new Generated\OffsetFetchRequest\OffsetFetchRequestGroup\OffsetFetchRequestTopics(
+                                name: $topic,
+                                topicId: $topicId,
+                                partitionIndexes: [$partition],
+                            ),
+                        ],
+                    ),
+                ],
+                requireStable: false,
+            ),
+            $limit,
+        );
+
+        $errors = Errors::for($response);
+        if (!$errors->empty()) {
+            throw new KafkaRefused((string) $errors);
+        }
+
+        foreach ($response->topics as $responseTopic) {
+            foreach ($responseTopic->partitions as $responsePartition) {
+                if ($responsePartition->partitionIndex === $partition) {
+                    return $responsePartition->committedOffset;
+                }
+            }
+        }
+
+        foreach ($response->groups as $group) {
+            foreach ($group->topics as $responseTopic) {
+                foreach ($responseTopic->partitions as $responsePartition) {
+                    if ($responsePartition->partitionIndex === $partition) {
+                        return $responsePartition->committedOffset;
+                    }
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    /**
      * Returns the ids of the members of a group, as its coordinator sees them.
      *
      * @param non-empty-string $groupId
@@ -489,6 +552,7 @@ final readonly class Kafka
      *
      * @param non-empty-string|non-empty-list<non-empty-string> $topics
      * @param ?TimeSpan $requestTimeout the request timeout of the client of the consumer
+     * @param ?non-empty-string $groupId null means a new unique group
      * @return array{Proxy, Consumer}
      */
     public function proxiedGroupConsumer(
@@ -496,12 +560,14 @@ final readonly class Kafka
         ?TimeSpan $requestTimeout = null,
         ?TimeSpan $sessionTimeout = null,
         ?TimeSpan $heartbeatInterval = null,
+        ?string $groupId = null,
     ): array {
         $proxy = $this->proxy(new Config\Endpoint('kafka-proxied-standalone', 9094), self::PROXIED_PORT);
         $client = $this->createClient(seeds: [$proxy->endpoint], requestTimeout: $requestTimeout);
 
         return [$proxy, $this->groupConsumer(
             $topics,
+            $groupId,
             client: $client,
             sessionTimeout: $sessionTimeout,
             heartbeatInterval: $heartbeatInterval,
@@ -800,7 +866,8 @@ final readonly class Kafka
 
     /**
      * Reads from the consumer until it gives at least $count records.
-     * Returns all records that it read.
+     * Returns all records that it read. Every batch that it reads is
+     * processed, so autocommit can commit it.
      *
      * @param positive-int $count
      * @return list<Consumer\Record>
@@ -814,12 +881,16 @@ final readonly class Kafka
         $probe = static function (Cancellation $cancellation) use ($consumer, $count, &$records): array {
             // The read stops after the batch that gives enough records. The other
             // batches stay in the buffer of the consumer for the next read.
-            $read = async(static function () use ($consumer, $count, $cancellation, &$records): void {
-                foreach ($consumer->consume(ConsumeMode::Stream, $cancellation) as $batch) {
+            // A break would leave the last batch unprocessed. The cancellation ends
+            // the iteration after this batch, so the batch is processed.
+            $enough = new DeferredCancellation();
+
+            $read = async(static function () use ($consumer, $count, $cancellation, $enough, &$records): void {
+                foreach ($consumer->consume(ConsumeMode::Stream, new CompositeCancellation($cancellation, $enough->getCancellation())) as $batch) {
                     $records = [...$records, ...$batch];
 
                     if (\count($records) >= $count) {
-                        break;
+                        $enough->cancel();
                     }
                 }
             });

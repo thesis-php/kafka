@@ -336,26 +336,69 @@ try {
 There are two ways to commit in a group.
 
 `commitRecords()` commits the records you pass. For each partition it commits the
-highest offset.
+highest offset + 1. A committed offset covers every record before it, so commit
+only when the whole prefix is processed.
 
 ```php
 $consumer->commitRecords($batch);
 ```
 
-`commitUncommitted()` commits the position the consumer tracked for you, across
-all owned partitions. You do not pass the records back. Already committed
-offsets are skipped, so it is a no-op when nothing new arrived.
+`commitUncommitted()` commits the delivered position of each partition that the
+member owns now. This is the position behind the last batch that the consumer
+gave you, also the batch you work on now. You do not pass the records back.
+Already committed offsets are skipped, so it is a no-op when nothing new
+arrived, and also before the first join.
 
 ```php
 $consumer->commitUncommitted();
+```
+
+Both methods throw when the commit fails. A failed commit does not close the
+consumer, and the positions stay, so a later commit can send them.
+
+- `Exception\CommitRejected`: the member does not own the partitions in
+  `$partitions` now. It has lost them at a rebalance, or it has not joined the
+  group yet. Nothing is committed. Do not retry: the member that owns a
+  partition reads its records again. When the broker rejected the commit, the
+  previous exception is the `Exception\ProtocolError` of the broker.
+  `commitRecords()` checks the partitions before it sends anything: one record of
+  a partition that the member does not own rejects the whole call.
+- `Exception\RequestTimedOut`: the coordinator did not answer in time.
+- `Exception\ConsumerClosed`: the consumer is closed, or a fatal error has
+  closed it.
+- Any other error of the broker is `Exception\ProtocolError`.
+
+```php
+use Thesis\Kafka\Exception\CommitRejected;
+
+try {
+    $consumer->commitRecords($batch);
+} catch (CommitRejected $e) {
+    // a rebalance: the new owner of $e->partitions reads these records again
+}
 ```
 
 See [examples/commit-uncommitted.php](examples/commit-uncommitted.php).
 
 ### Autocommit
 
-Set `autocommit: true` to commit the delivered position on a timer. Tune the
+Set `autocommit: true` to commit the processed position on a timer. Tune the
 period with `autocommitInterval`.
+
+A batch is processed when the `foreach` over `consume()` asks for the next
+batch, or when the iteration ends on its own after this batch: the end of a
+`Poll`, the cancellation, `close()`. A batch whose loop body ends with `break`
+or with an exception is not processed. A batch whose generation ends at a
+rebalance while you work on it is not processed either: its partition can
+belong to another member now. A later processed batch of the same partition
+covers such a batch.
+
+Autocommit never commits the batch you work on. The consumer also commits the
+processed position before it rejoins the group at a rebalance, and at `close()`.
+`close()` does not wait for the batch in work: this batch is not committed, and
+the next member reads it again. The commit at `close()` has the request timeout,
+but not more than the session timeout. A failure of these commits is written to
+the log. It does not reach you and does not close the consumer.
 
 ```php
 use Thesis\Time\TimeSpan;

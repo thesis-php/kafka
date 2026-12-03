@@ -46,7 +46,11 @@ try {
             dump($batch);
         }
 
-        $consumer->commitUncommitted();
+        try {
+            $consumer->commitUncommitted();
+        } catch (Exception\CommitRejected) {
+            // A rebalance: the new owner of these partitions reads the records again.
+        }
     }
 } catch (Exception\ConsumerClosed) {
     // close() was called from the signal handler above.
