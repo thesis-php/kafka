@@ -343,7 +343,7 @@ final readonly class ConsumerLifecycleTest
                 $failure = $e;
             }
 
-            Assert::notNull($failure);
+            Assert::instanceOf($failure, \Throwable::class);
             Assert::true(!$failure instanceof ConsumerClosed, 'The consumer must not be closed.');
 
             $proxy->reconnect();
